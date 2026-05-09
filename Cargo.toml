@@ -4,3 +4,16 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+digest = "0.11"
+sha2 = "0.11"
+sha3 = "0.11"
+blake3 = { version = "1.8", features = ["rayon", "traits-preview"] }
+rayon = "1"
+hmac = "0.13"
+sha3-kmac = "0.3"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
