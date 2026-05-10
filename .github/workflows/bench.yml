@@ -1,0 +1,97 @@
+name: bench
+
+# Manual trigger only — benchmarks are expensive (~3 min wall per runner) and
+# results vary on shared CI VMs, so running on every push/PR is wasteful.
+# Trigger from the Actions tab when you want a CPU comparison.
+on:
+  workflow_dispatch:
+
+jobs:
+  bench:
+    name: ${{ matrix.label }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest        # x86_64 — Intel Xeon (typically with SHA-NI + AVX2; AVX-512 sometimes)
+            label: x86_64-linux
+          - os: ubuntu-24.04-arm     # AArch64 — Ampere Altra / Cobalt 100 (NEON + ARMv8 SHA-256, no SHA-512 ext)
+            label: aarch64-linux
+          - os: macos-latest         # Apple Silicon — ARMv8.4+ (NEON + SHA-256 + SHA-512 hardware ext)
+            label: apple-silicon
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: CPU info
+        shell: bash
+        run: |
+          {
+            echo "## CPU info — ${{ matrix.label }}"
+            echo
+            echo '```'
+            uname -srm
+            rustc --version
+            echo
+            if [[ "$RUNNER_OS" == "Linux" ]]; then
+              grep -m1 'model name\|Hardware\|Model' /proc/cpuinfo || true
+              echo "cores: $(nproc)"
+              echo "--- relevant features ---"
+              # x86: sha_ni / avx2 / avx512f, ARM: sha2 / sha512 / aes / pmull (in Features line)
+              grep -m1 -oE 'sha_ni|sha512|sha2|sha3|aes|pmull|avx2|avx512[a-z]*' /proc/cpuinfo | sort -u || true
+            elif [[ "$RUNNER_OS" == "macOS" ]]; then
+              sysctl -n machdep.cpu.brand_string
+              echo "cores: $(sysctl -n hw.ncpu) (perf=$(sysctl -n hw.perflevel0.physicalcpu 2>/dev/null || echo ?), eff=$(sysctl -n hw.perflevel1.physicalcpu 2>/dev/null || echo ?))"
+              echo "--- ARM crypto extensions ---"
+              for feat in FEAT_SHA256 FEAT_SHA512 FEAT_SHA3 FEAT_AES FEAT_PMULL; do
+                v=$(sysctl -n "hw.optional.arm.$feat" 2>/dev/null || echo "?")
+                echo "  $feat = $v"
+              done
+            fi
+            echo '```'
+            echo
+            echo "> **Note:** the harness pins the rayon pool to **8 threads** (`hashbench::run_benchmark`)."
+            echo "> If this runner has fewer physical cores, BLAKE3 (8t) numbers will be over-subscribed"
+            echo "> and don't represent true 8-core scaling — the rayon coordination overhead amplifies."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Build (release, both binaries)
+        run: cargo build --release --bins
+
+      - name: Hash benchmark
+        shell: bash
+        run: |
+          ./target/release/hash | tee hash-${{ matrix.label }}.txt
+          {
+            echo
+            echo "## Hash throughput — ${{ matrix.label }}"
+            echo
+            echo '```'
+            cat hash-${{ matrix.label }}.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: HMAC benchmark
+        shell: bash
+        run: |
+          ./target/release/hmac | tee hmac-${{ matrix.label }}.txt
+          {
+            echo
+            echo "## MAC throughput — ${{ matrix.label }}"
+            echo
+            echo '```'
+            cat hmac-${{ matrix.label }}.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: results-${{ matrix.label }}
+          path: |
+            hash-${{ matrix.label }}.txt
+            hmac-${{ matrix.label }}.txt
+          if-no-files-found: error
